@@ -62,6 +62,22 @@ To return to normal, choose **Disabled (Use Real Platform)** and reconnect/resta
 - **`Could not resolve ./userplugins/...`**: check that `index.ts` is directly inside `src/userplugins/deviceSpoofer/`.
 - **Plugin not listed**: ensure `pnpm build` succeeded, then restart Discord.
 - **Indicator doesn't change**: try a full restart, verify from another account, and keep in mind Discord may reject or ignore particular platform identifiers.
+- **Check if the spoof is applied**: open DevTools (`Ctrl+Shift+I`) and run `__deviceSpoofer.status()`. `lastIdentify` should show your selected platform and `fastConnectBlocked` should be `true`.
+
+## Changelog
+
+### 2026-12-08: Fast Connect fix
+
+- **Fixed**: the spoof stopped working because Discord added a "Fast Connect" script that sends the Gateway IDENTIFY with your real platform before Vencord loads.
+- **Changed**: the plugin now uses Vencord webpack patches instead of patching `socket.send` at runtime. When a platform is selected, the Fast Connect socket is discarded so Discord sends a normal IDENTIFY with the spoofed properties.
+- **Changed**: `__deviceSpoofer.status()` now shows `lastIdentify` and `fastConnectBlocked`.
+- **Note**: since the plugin now uses patches, fully restart Discord after enabling it.
+
+### 2026-10-30: Initial release
+
+- Platform presets for Windows, Web, Android, iOS and Meta Quest / VR.
+- Runtime reconnect when the selected platform changes.
+- `__deviceSpoofer` DevTools helpers (`status`, `sessions`, `reconnect`).
 
 ## License
 
