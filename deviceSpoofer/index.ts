@@ -14,7 +14,6 @@ type Platform = "off" | "desktop" | "web" | "android" | "ios" | "vr";
 type ClientProperties = { os: string; browser: string; device: string; };
 
 type GatewaySocket = {
-    send: (...args: any[]) => any;
     sessionId?: string | null;
     seq?: number | null;
     webSocket?: WebSocket | null;
@@ -27,13 +26,12 @@ const profiles: Record<Exclude<Platform, "off">, ClientProperties> = {
     web: { os: "Windows", browser: "Chrome", device: "" },
     android: { os: "Android", browser: "Discord Android", device: "Discord Android" },
     ios: { os: "iOS", browser: "Discord iOS", device: "Discord iOS" },
-    // Keep the user-confirmed Meta Quest profile unchanged.
     vr: { os: "Android", browser: "Discord VR", device: "Meta Quest" }
 };
 
 let running = false;
-let patchedSocket: GatewaySocket | null = null;
-let originalSend: GatewaySocket["send"] | null = null;
+let lastIdentify: Platform | null = null;
+let fastConnectBlocked = false;
 
 const settings = definePluginSettings({
     platform: {
@@ -55,8 +53,18 @@ const settings = definePluginSettings({
     }
 });
 
+function getProfile(): ClientProperties | null {
+    const selected = settings.store.platform as Platform;
+    if (selected === "off") return null;
+    return profiles[selected] ?? null;
+}
+
 function getGateway(): any {
-    return findByProps("getSocket", "isConnected");
+    try {
+        return findByProps("getSocket", "isConnected");
+    } catch {
+        return null;
+    }
 }
 
 function getSocket(): GatewaySocket | null {
@@ -68,50 +76,7 @@ function getSocket(): GatewaySocket | null {
     }
 }
 
-function detach() {
-    if (patchedSocket && originalSend) patchedSocket.send = originalSend;
-    patchedSocket = null;
-    originalSend = null;
-}
-
-function attach(socket: GatewaySocket) {
-    if (patchedSocket === socket && originalSend) return;
-    detach();
-
-    if (typeof socket.send !== "function") {
-        console.warn("[DeviceSpoofer] Gateway socket.send is unavailable");
-        return;
-    }
-
-    const previous = socket.send;
-    socket.send = function (...args: any[]) {
-        const [opcode, packet] = args;
-        const selected = settings.store.platform as Platform;
-        const spoof = selected === "off" ? null : profiles[selected];
-
-        // Gateway opcode 2 is IDENTIFY. RESUME does not send these properties.
-        if (opcode === 2 && spoof) {
-            const properties = packet?.properties ?? packet?.d?.properties;
-            if (properties && typeof properties === "object") {
-                Object.assign(properties, spoof);
-                // Older client builds may use legacy $-prefixed properties.
-                for (const key of ["os", "browser", "device"] as const) {
-                    const legacyKey = "$" + key;
-                    if (legacyKey in properties) properties[legacyKey] = spoof[key];
-                }
-                console.info("[DeviceSpoofer] Gateway IDENTIFY updated:", selected);
-            } else {
-                console.warn("[DeviceSpoofer] IDENTIFY packet did not contain recognized properties");
-            }
-        }
-        return previous.apply(this, args);
-    };
-    patchedSocket = socket;
-    originalSend = previous;
-}
-
 function reconnect(socket: GatewaySocket) {
-    // A new IDENTIFY is required for platform changes to take effect.
     socket.sessionId = null;
     socket.seq = 0;
     const ws = socket.webSocket;
@@ -134,16 +99,14 @@ function reconnectWithCurrentPlatform() {
         console.warn("[DeviceSpoofer] Gateway socket not found. Restart Discord");
         return;
     }
-    if (running) attach(socket);
     reconnect(socket);
 }
 
-// Diagnostics expose platform/session types, never authentication tokens.
 function debugStatus() {
-    const socket = getSocket();
     const status = {
         selected: settings.store.platform,
-        patched: socket != null && socket === patchedSocket,
+        lastIdentify: lastIdentify ?? "none",
+        fastConnectBlocked,
         connected: Boolean(getGateway()?.isConnected?.())
     };
     console.table(status);
@@ -171,33 +134,70 @@ export default definePlugin({
     authors: [{ name: "Babou", id: 0n }],
     settings,
 
+    patches: [
+        {
+            find: "_doFastConnectIdentify(){",
+            replacement: [
+                {
+                    match: /(?<=let \i=)window\._ws(?=,)/,
+                    replace: "$self.takeFastConnectSocket()"
+                },
+                {
+                    match: /(?<=capabilities:\d+,properties:)(\i)(?=,presence:)/,
+                    replace: "$self.spoofProperties($1)"
+                }
+            ]
+        }
+    ],
+
+    takeFastConnectSocket() {
+        const fastConnect = (window as any)._ws;
+        if (fastConnect == null || getProfile() == null) return fastConnect;
+
+        (window as any)._ws = null;
+        try {
+            fastConnect.ws?.close(1000);
+        } catch { }
+        fastConnectBlocked = true;
+        console.info("[DeviceSpoofer] Discarded the fast connect socket so the spoofed IDENTIFY is used");
+        return null;
+    },
+
+    spoofProperties(properties: Record<string, any> | null | undefined) {
+        const spoof = getProfile();
+        if (!spoof) {
+            lastIdentify = "off";
+            return properties;
+        }
+
+        const patched: Record<string, any> = { ...properties, ...spoof };
+        for (const key of ["os", "browser", "device"] as const) {
+            const legacyKey = "$" + key;
+            if (legacyKey in patched) patched[legacyKey] = spoof[key];
+        }
+
+        lastIdentify = settings.store.platform as Platform;
+        console.info("[DeviceSpoofer] Gateway IDENTIFY updated:", lastIdentify);
+        return patched;
+    },
+
     start() {
-        // Invalid selections left by older releases return to the default.
         const selected = settings.store.platform as string;
         if (selected !== "off" && !(selected in profiles)) {
             settings.store.platform = "off";
         }
 
         running = true;
-        const socket = getSocket();
-        if (socket) attach(socket);
-        else console.warn("[DeviceSpoofer] Gateway socket not found. Check Discord compatibility");
 
-        // Optional diagnostic helpers for Discord DevTools.
         (window as any).__deviceSpoofer = {
             status: debugStatus,
             sessions: debugSessions,
             reconnect: reconnectWithCurrentPlatform
         };
-
-        if (settings.store.platform !== "off" && socket) reconnectWithCurrentPlatform();
     },
 
     stop() {
         running = false;
-        detach();
         delete (window as any).__deviceSpoofer;
-        const socket = getSocket();
-        if (socket) reconnect(socket);
     }
 });
